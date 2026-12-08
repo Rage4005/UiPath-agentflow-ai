@@ -840,3 +840,266 @@ def test_order_reference_extraction_and_normalization_regression(tmp_path: Path)
         assert general_resp.json()["category"] == "GENERAL_ENQUIRY"
         assert general_resp.json()["order_reference"] is None
         assert general_resp.json()["requires_human_approval"] is False
+
+
+def test_phase33_order_status_edge_cases(tmp_path: Path) -> None:
+    import asyncio
+
+    captured_start_payloads: list[dict] = []
+    job_outputs: dict[str, str] = {}
+    next_job = 99700
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal next_job
+        if request.url.path == "/acme-org/identity_/connect/token":
+            return httpx.Response(200, json={"access_token": "tok-p33", "expires_in": 3600})
+        if request.url.path == "/acme-org/DefaultTenant/orchestrator_/odata/Releases":
+            return httpx.Response(
+                200,
+                json={
+                    "value": [
+                        {
+                            "Id": 2094523,
+                            "Key": "69b912bd-1cc1-4fe0-91a8-543bf1af894b",
+                            "Name": "AgentFlow_TicketProcessor",
+                            "ProcessKey": "Solution.20.process.RPA.Workflow",
+                            "ProcessVersion": "1.0.0",
+                        },
+                        {
+                            "Id": 2094600,
+                            "Key": "c199126f-bef7-4986-92a7-9cb4cdd618da",
+                            "Name": "AgentFlow_OrderStatusLookup",
+                            "ProcessKey": "AgentFlow_OrderStatusLookup.process.RPA.Workflow",
+                            "ProcessVersion": "1.0.1",
+                        },
+                        {
+                            "Id": 2094619,
+                            "Key": "3d800c3f-85e6-4203-9b13-302463392219",
+                            "Name": "AgentFlow_OrderStatusLookup.process.RPA.Workflow",
+                            "ProcessKey": "AgentFlow_OrderStatusLookup.process.RPA.Workflow",
+                            "ProcessVersion": "1.0.2",
+                        },
+                    ]
+                },
+            )
+        if request.url.path == "/acme-org/DefaultTenant/orchestrator_/odata/Jobs/UiPath.Server.Configuration.OData.StartJobs":
+            payload = json.loads(request.content.decode("utf-8"))
+            captured_start_payloads.append(payload)
+            next_job += 1
+            jid = str(next_job)
+            in_args = json.loads(payload["startInfo"]["InputArguments"])
+            ref = in_args.get("in_orderReference", "")
+            contract = lookup_mock_order(ref, reference_id=in_args.get("in_ticketNumber"))
+            if contract.found:
+                job_outputs[jid] = json.dumps(
+                    {
+                        "out_referenceId": contract.out_referenceId,
+                        "out_orderStatus": f'"{contract.out_orderStatus}"',
+                        "out_trackingNumber": f'"{contract.out_trackingNumber}"',
+                        "out_estimatedDelivery": contract.out_estimatedDelivery,
+                        "out_summary": f'"{contract.out_summary}"',
+                    }
+                )
+            else:
+                job_outputs[jid] = json.dumps(
+                    {
+                        "out_referenceId": ref or contract.out_referenceId,
+                        "out_orderStatus": '"NOT FOUND"' if ref else '"MISSING_ORDER_REFERENCE"',
+                        "out_trackingNumber": "",
+                        "out_estimatedDelivery": "",
+                        "out_summary": f'"{contract.out_summary}"',
+                    }
+                )
+            return httpx.Response(
+                201,
+                json={
+                    "value": [
+                        {
+                            "Id": next_job,
+                            "Key": f"key-{jid}",
+                            "ReleaseName": "AgentFlow_OrderStatusLookup.process.RPA.Workflow",
+                            "State": "Pending",
+                        }
+                    ]
+                },
+            )
+        for jid, raw_out in job_outputs.items():
+            if request.url.path == f"/acme-org/DefaultTenant/orchestrator_/odata/Jobs({jid})":
+                return httpx.Response(
+                    200,
+                    json={
+                        "Id": int(jid),
+                        "Key": f"key-{jid}",
+                        "ReleaseKey": "3d800c3f-85e6-4203-9b13-302463392219",
+                        "ReleaseName": "AgentFlow_OrderStatusLookup.process.RPA.Workflow",
+                        "State": "Successful",
+                        "Info": "Job completed",
+                        "OutputArguments": raw_out,
+                        "StartTime": "2026-12-07T12:00:00Z",
+                        "EndTime": "2026-12-07T12:00:02Z",
+                    },
+                )
+        return httpx.Response(404)
+
+    settings = _settings(tmp_path)
+    provider = UiPathOrchestratorProvider(settings=settings, transport=httpx.MockTransport(handler))
+    app = create_app(settings_override=settings, execution_provider_override=provider, uipath_provider_override=provider)
+
+    # Direct mock catalog normalization checks for all 5 edge-case inputs
+    assert lookup_mock_order("ORD-88109").found is True
+    assert lookup_mock_order("ord-88109").out_referenceId == "ORD-88109"
+    assert lookup_mock_order(" ORD-88109 ").out_trackingNumber == "1Z999AA10123456784"
+    assert lookup_mock_order("ORD-00000").out_orderStatus == "NOT_FOUND"
+    assert lookup_mock_order(None).out_orderStatus == "MISSING_ORDER_REFERENCE"
+
+    with TestClient(app) as client:
+        cust_headers = _auth_headers(client, "customer@acme.example", "CustomerPass123!")
+        admin_headers = _auth_headers(client, "admin@agentflow.local", "AdminPass123!")
+
+        # Scenario 1: Valid order reference ORD-88109 (extracted, approval-gated, normalized output, stays IN_PROGRESS)
+        t_valid = client.post(
+            "/api/tickets",
+            headers=cust_headers,
+            json={
+                "subject": "Order status check valid",
+                "description": "Where is my order ORD-88109? Please provide tracking and delivery ETA.",
+            },
+        ).json()
+        assert t_valid["category"] == "ORDER_STATUS"
+        assert t_valid["order_reference"] == "ORD-88109"
+        assert t_valid["requires_human_approval"] is True
+        assert t_valid["status"] == "PENDING_APPROVAL"
+        assert client.post(
+            f"/api/admin/tickets/{t_valid['id']}/execute",
+            headers=admin_headers,
+            json={"action": "order_status_lookup"},
+        ).status_code == 400
+        client.post(f"/api/admin/tickets/{t_valid['id']}/approve", headers=admin_headers, json={})
+        client.post(
+            f"/api/admin/tickets/{t_valid['id']}/execute",
+            headers=admin_headers,
+            json={"action": "order_status_lookup"},
+        )
+        s_valid = client.post(f"/api/admin/tickets/{t_valid['id']}/execution/sync", headers=admin_headers).json()
+        assert s_valid["execution_status"] == "SUCCEEDED"
+        assert s_valid["status"] == "IN_PROGRESS"
+        assert s_valid["latest_order_lookup"]["lookup_status"] == "FOUND"
+        assert s_valid["latest_order_lookup"]["order_status"] == "In Transit"
+        assert s_valid["latest_order_lookup"]["tracking_number"] == "1Z999AA10123456784"
+        assert s_valid["execution_jobs"][0]["output_arguments"]["out_orderStatus"] == "In Transit"
+
+        # Scenario 2: Invalid/unknown order reference ORD-00000 -> NOT_FOUND, status stays IN_PROGRESS
+        t_invalid = client.post(
+            "/api/tickets",
+            headers=cust_headers,
+            json={
+                "subject": "Order status check unknown",
+                "description": "Please look up tracking for order ORD-00000.",
+            },
+        ).json()
+        assert t_invalid["category"] == "ORDER_STATUS"
+        assert t_invalid["order_reference"] == "ORD-00000"
+        assert t_invalid["requires_human_approval"] is True
+        client.post(f"/api/admin/tickets/{t_invalid['id']}/approve", headers=admin_headers, json={})
+        client.post(
+            f"/api/admin/tickets/{t_invalid['id']}/execute",
+            headers=admin_headers,
+            json={"action": "order_status_lookup"},
+        )
+        s_invalid = client.post(f"/api/admin/tickets/{t_invalid['id']}/execution/sync", headers=admin_headers).json()
+        assert s_invalid["execution_status"] == "SUCCEEDED"
+        assert s_invalid["status"] == "IN_PROGRESS"
+        assert s_invalid["latest_order_lookup"]["lookup_status"] == "NOT_FOUND"
+        assert s_invalid["latest_order_lookup"]["order_status"] == "NOT FOUND"
+        assert s_invalid["latest_order_lookup"]["tracking_number"] is None
+        assert s_invalid["execution_jobs"][0]["output_arguments"]["out_orderStatus"] == "NOT FOUND"
+
+        # Scenario 3: Missing order reference -> None preserved and dispatch blocked
+        t_missing = client.post(
+            "/api/tickets",
+            headers=cust_headers,
+            json={
+                "subject": "Where is my order package?",
+                "description": "Can you share shipping tracking? I do not have any order number.",
+            },
+        ).json()
+        assert t_missing["category"] == "ORDER_STATUS"
+        assert t_missing["order_reference"] is None
+        assert t_missing["requires_human_approval"] is True
+        client.post(f"/api/admin/tickets/{t_missing['id']}/approve", headers=admin_headers, json={})
+        prior_calls = len(captured_start_payloads)
+        blocked_missing = client.post(
+            f"/api/admin/tickets/{t_missing['id']}/execute",
+            headers=admin_headers,
+            json={"action": "order_status_lookup"},
+        )
+        assert blocked_missing.status_code == 400
+        assert blocked_missing.json()["error"]["code"] == "ORDER_REFERENCE_REQUIRED"
+        assert len(captured_start_payloads) == prior_calls
+
+        # Scenario 4: Lowercase reference ord-88109 via chat -> normalized to ORD-88109, executed, stays IN_PROGRESS
+        chat_lower = client.post(
+            "/api/chat/assist",
+            headers=cust_headers,
+            json={
+                "message": "Hi team, where is my order ord-88109? Please check tracking ETA.",
+                "order_reference": None,
+                "auto_create_ticket": True,
+            },
+        )
+        assert chat_lower.status_code == 200
+        t_lower = chat_lower.json()["ticket"]
+        assert t_lower["category"] == "ORDER_STATUS"
+        assert t_lower["order_reference"] == "ORD-88109"
+        assert t_lower["requires_human_approval"] is True
+        client.post(f"/api/admin/tickets/{t_lower['id']}/approve", headers=admin_headers, json={})
+        client.post(
+            f"/api/admin/tickets/{t_lower['id']}/execute",
+            headers=admin_headers,
+            json={"action": "order_status_lookup"},
+        )
+        assert json.loads(captured_start_payloads[-1]["startInfo"]["InputArguments"])["in_orderReference"] == "ORD-88109"
+        s_lower = client.post(f"/api/admin/tickets/{t_lower['id']}/execution/sync", headers=admin_headers).json()
+        assert s_lower["execution_status"] == "SUCCEEDED"
+        assert s_lower["status"] == "IN_PROGRESS"
+        assert s_lower["latest_order_lookup"]["lookup_status"] == "FOUND"
+
+        # Scenario 5: Extra whitespace " ORD-88109 " -> trimmed/normalized to "ORD-88109" across ticket, UiPath, and mock catalog
+        t_ws = client.post(
+            "/api/tickets",
+            headers=cust_headers,
+            json={
+                "subject": "Whitespace order status check",
+                "description": "Checking shipment status and carrier tracking number for my order.",
+                "order_reference": " ORD-88109 ",
+            },
+        ).json()
+        assert t_ws["category"] == "ORDER_STATUS"
+        assert t_ws["order_reference"] == "ORD-88109"
+        assert t_ws["requires_human_approval"] is True
+        client.post(f"/api/admin/tickets/{t_ws['id']}/approve", headers=admin_headers, json={})
+        client.post(
+            f"/api/admin/tickets/{t_ws['id']}/execute",
+            headers=admin_headers,
+            json={"action": "order_status_lookup"},
+        )
+        assert json.loads(captured_start_payloads[-1]["startInfo"]["InputArguments"])["in_orderReference"] == "ORD-88109"
+        s_ws = client.post(f"/api/admin/tickets/{t_ws['id']}/execution/sync", headers=admin_headers).json()
+        assert s_ws["execution_status"] == "SUCCEEDED"
+        assert s_ws["status"] == "IN_PROGRESS"
+        assert s_ws["latest_order_lookup"]["lookup_status"] == "FOUND"
+
+        # Also verify direct provider.dispatch trims whitespace in in_orderReference
+        direct_res = asyncio.run(
+            provider.dispatch(
+                ticket_id="direct-ws-1",
+                ticket_number="AF-DIRECT-1",
+                category="ORDER_STATUS",
+                action="order_status_lookup",
+                approved_response="Approved",
+                order_reference=" ORD-88109 ",
+                approved_by_email="admin@agentflow.local",
+            )
+        )
+        assert direct_res.status.value == "QUEUED"
+        assert json.loads(captured_start_payloads[-1]["startInfo"]["InputArguments"])["in_orderReference"] == "ORD-88109"

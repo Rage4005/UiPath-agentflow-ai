@@ -1,0 +1,90 @@
+flowchart TB
+    subgraph FE["Frontend Layer (React + TypeScript + Vite :5173)"]
+        AUTH["AuthPage (Sign In / Register)"]
+        CTX["AuthContext (JWT + Role Resolution)"]
+        AUTH --> CTX
+
+        subgraph CP["Customer Entry Point (CustomerPortal)"]
+            CHAT["SupportChat (AI Support Concierge)"]
+            MODAL["CreateTicketModal (Structured Form)"]
+            CTKT["Ticket History & Stepper"]
+        end
+
+        subgraph AD["Admin Entry Point (AdminDashboard)"]
+            KPI["Operations Overview & KPIs"]
+            APPR["Approval Queue & Governance Controls"]
+            EXEC["Execution Dispatch & History"]
+            OLRES["Order Status Lookup Result Panel"]
+            AUDIT["Audit History & Event Timeline"]
+        end
+
+        CTX -->|"role: customer"| CP
+        CTX -->|"role: admin / agent"| AD
+    end
+
+    subgraph BE["Backend Layer (FastAPI Python :8000)"]
+        API["FastAPI Routes (/api/health, /auth, /tickets, /chat/assist, /admin)"]
+        TSVC["TicketService (Dedup, Triage, Approval Gate, Execution)"]
+
+        subgraph AI["AI Provider Abstraction (AISupportEngine)"]
+            HEUR["HeuristicAIProvider (Default Local Engine)"]
+            OAI["OpenAICompatibleAIProvider (Optional LLM)"]
+            GUARD["Policy Guardrails & Claim Sanitizer"]
+            OREF["Order Ref Extractor (order_reference.py)"]
+            HEUR --> GUARD
+            OAI --> GUARD
+            GUARD --> OREF
+        end
+
+        subgraph NORM["Normalization & Validation"]
+            ONORM["Output Normalizer (output_normalization.py)"]
+            OLPARSE["OrderLookupResultOut Parser"]
+            MOCK["Mock Order Catalog (mock_orders.json / mock_orders.py)"]
+            ONORM --> OLPARSE
+        end
+
+        API --> TSVC
+        TSVC --> AI
+        TSVC --> NORM
+    end
+
+    subgraph DB["Persistence Layer (Repository Abstraction)"]
+        SQLITE[("SQLite Local DB (Default: SqliteRepository)")]
+        SUPA[("Supabase PostgreSQL + Auth (Optional: Migrations 001-005)")]
+        TSVC -->|"STORAGE_MODE=local"| SQLITE
+        TSVC -.->|"STORAGE_MODE=supabase"| SUPA
+    end
+
+    subgraph UIP["UiPath Automation Cloud Orchestrator (Folder: Shared)"]
+        OAUTH["OAuth 2.0 Client Credentials (identity_/connect/token)"]
+        PROV["UiPathOrchestratorProvider (ExternalExecutionProvider)"]
+        REL["Dynamic Release Discovery (GET /odata/Releases)"]
+
+        OAUTH --> PROV
+        REL --> PROV
+
+        subgraph FLOW_ORDER["Order Status Lookup Flow (ORDER_STATUS + order_status_lookup)"]
+            P_ORD["AgentFlow_OrderStatusLookup.process.RPA.Workflow v1.0.2 (Serverless)"]
+        end
+
+        subgraph FLOW_GEN["General Ticket Processing Flow (All Other Actions)"]
+            P_GEN["AgentFlow_TicketProcessor v1.0.0 (Serverless)"]
+        end
+
+        PROV -->|"Dynamic Route: ORDER_STATUS + order_status_lookup"| P_ORD
+        PROV -->|"Dynamic Route: GENERAL_ENQUIRY / REFUND_REQUEST / Others"| P_GEN
+    end
+
+    subgraph PLANNED["Planned / Optional Stubs (Not Production Active)"]
+        MSG["Messaging Delivery (Default: UnconfiguredMessagingProvider; Webhook stub)"]
+        CLOUD["Production Cloud Hosting & Live Carrier/ERP APIs (Planned)"]
+    end
+
+    CP -->|"Vite Proxy /api/*"| API
+    AD -->|"Vite Proxy /api/*"| API
+    TSVC -->|"Approved Only + Atomic Claim"| PROV
+    P_ORD -->|"OutputArguments -> JSON"| ONORM
+    P_GEN -->|"OutputArguments -> JSON"| ONORM
+    MOCK -.->|"Test Order Catalog Reference"| P_ORD
+    TSVC -.->|"Approved Response Status"| MSG
+    MOCK -.->|"Future Live Integration"| CLOUD

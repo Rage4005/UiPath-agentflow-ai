@@ -716,7 +716,7 @@ class UiPathOrchestratorProvider(ExternalExecutionProvider):
             "in_ticketNumber": ticket_number,
             "in_category": category,
             "in_action": action,
-            "in_orderReference": order_reference or "",
+            "in_orderReference": (order_reference or "").strip(),
             "in_approvedByEmail": approved_by_email or "",
         }
         payload = {

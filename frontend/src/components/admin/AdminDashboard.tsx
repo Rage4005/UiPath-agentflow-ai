@@ -2,12 +2,18 @@ import React, { useCallback, useEffect, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
+  ArrowLeft,
   Bot,
+  Check,
   CheckCircle2,
+  Copy,
   Cpu,
   FolderKanban,
   Inbox,
+  Loader2,
   MailWarning,
+  PackageCheck,
+  PackageX,
   Play,
   RefreshCw,
   Search,
@@ -15,15 +21,18 @@ import {
   ShieldAlert,
   ShieldCheck,
   User,
+  X,
   XCircle,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { api } from '../../lib/api';
 import {
   executionHistoryCardClass,
+  executionStateHint,
   formatCategory,
   formatDateTime,
   formatExecutionDuration,
+  formatLookupStatusLabel,
   formatOutputValue,
   formatRelativeTime,
 } from '../../lib/format';
@@ -78,6 +87,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ activeTab, onTab
   const [selectedReleaseKey, setSelectedReleaseKey] = useState('');
   const [auditTab, setAuditTab] = useState<'approvals' | 'events'>('approvals');
   const [actionLoading, setActionLoading] = useState(false);
+  const [inspectingTicket, setInspectingTicket] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [copiedTracking, setCopiedTracking] = useState(false);
   const [actionBanner, setActionBanner] = useState<{ type: 'error' | 'warning' | 'info'; text: string } | null>(null);
 
   const checkUiPathHealth = useCallback(async () => {
@@ -86,6 +98,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ activeTab, onTab
     try {
       const status = await api.adminUiPathHealth(token);
       setUipathStatus(status);
+    } catch (err) {
+      setActionBanner({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Unable to check UiPath Orchestrator health.',
+      });
     } finally {
       setCheckingUiPath(false);
     }
@@ -94,6 +111,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ activeTab, onTab
   const loadData = useCallback(async () => {
     if (!token) return;
     setLoading(true);
+    setLoadError(null);
     try {
       const [metricsData, ticketList, uiStatus] = await Promise.all([
         api.adminMetrics(token),
@@ -108,6 +126,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ activeTab, onTab
       setMetrics(metricsData);
       setTickets(ticketList);
       if (uiStatus) setUipathStatus(uiStatus);
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'Unable to load admin operations data.');
     } finally {
       setLoading(false);
     }
@@ -215,14 +235,42 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ activeTab, onTab
   const inspectTicket = async (ticketId: string) => {
     if (!token) return;
     setActionBanner(null);
-    const detail = await api.getTicket(token, ticketId);
-    setSelectedTicket(detail);
-    setDraftResponse(detail.approved_response || detail.suggested_response || '');
-    setDecisionReason('');
-    setResolutionConfirmed(detail.resolution_confirmed);
-    setResolutionNote(detail.resolution_note || '');
-    setSelectedReleaseKey(resolveDefaultReleaseKey(detail, uipathStatus?.releases || []));
-    onTabChange('admin_tickets');
+    setInspectingTicket(true);
+    setCopiedTracking(false);
+    try {
+      const detail = await api.getTicket(token, ticketId);
+      setSelectedTicket(detail);
+      setDraftResponse(detail.approved_response || detail.suggested_response || '');
+      setDecisionReason('');
+      setResolutionConfirmed(detail.resolution_confirmed);
+      setResolutionNote(detail.resolution_note || '');
+      setSelectedReleaseKey(resolveDefaultReleaseKey(detail, uipathStatus?.releases || []));
+      onTabChange('admin_tickets');
+    } catch (err) {
+      setActionBanner({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Unable to load ticket details.',
+      });
+    } finally {
+      setInspectingTicket(false);
+    }
+  };
+
+  const handleCopyTracking = async (trackingValue: string) => {
+    try {
+      await navigator.clipboard.writeText(trackingValue);
+      setCopiedTracking(true);
+      window.setTimeout(() => setCopiedTracking(false), 2000);
+    } catch {
+      // Clipboard API unavailable in restricted contexts
+    }
+  };
+
+  const resetQueueFilters = () => {
+    setSearch('');
+    setStatusFilter('');
+    setPriorityFilter('');
+    setCategoryFilter('');
   };
 
   const handleStatusOrPriorityChange = async (updates: {
@@ -375,7 +423,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ activeTab, onTab
     try {
       const updated = await api.adminCancelExecution(token, selectedTicket.id);
       setSelectedTicket(updated);
+      setActionBanner({
+        type: 'info',
+        text: updated.execution_result || 'Execution cancellation recorded.',
+      });
       loadData();
+    } catch (err) {
+      setActionBanner({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Unable to cancel execution.',
+      });
     } finally {
       setActionLoading(false);
     }
@@ -407,12 +464,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ activeTab, onTab
     e.preventDefault();
     if (!token || !selectedTicket || !replyText.trim()) return;
     setActionLoading(true);
+    setActionBanner(null);
     try {
       await api.addMessage(token, selectedTicket.id, replyText.trim(), isInternalNote);
       setReplyText('');
       const refreshed = await api.getTicket(token, selectedTicket.id);
       setSelectedTicket(refreshed);
       loadData();
+    } catch (err) {
+      setActionBanner({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Unable to post message.',
+      });
     } finally {
       setActionLoading(false);
     }
@@ -421,6 +484,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ activeTab, onTab
   if (!token) return null;
 
   const totalForPct = Math.max(metrics?.total_tickets || 1, 1);
+  const hasActiveFilters = Boolean(search || statusFilter || priorityFilter || categoryFilter);
 
   return (
     <div className="space-y-6">
@@ -448,16 +512,51 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ activeTab, onTab
             </button>
           )}
           <button
+            type="button"
             onClick={loadData}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700/80 bg-navy-900 px-3 py-2 text-xs font-medium text-slate-300 hover:bg-navy-800"
+            disabled={loading}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700/80 bg-navy-900 px-3 py-2 text-xs font-medium text-slate-300 transition hover:bg-navy-800 disabled:opacity-60"
           >
-            <RefreshCw className="h-3.5 w-3.5" />
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
             Refresh
           </button>
         </div>
       </div>
 
+      {loadError && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-xs text-rose-200">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="h-4 w-4 shrink-0 text-rose-300" />
+            <span>{loadError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={loadData}
+            className="rounded-lg border border-rose-400/40 bg-rose-500/15 px-2.5 py-1 font-medium text-rose-100 hover:bg-rose-500/25"
+          >
+            Retry
+          </button>
+        </div>
+      )}
+
       {/* Overview Mode */}
+      {activeTab === 'admin_overview' && loading && !metrics && (
+        <div className="space-y-6">
+          <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+            {[0, 1, 2, 3].map((slot) => (
+              <div
+                key={slot}
+                className="h-32 animate-pulse rounded-xl border border-slate-800/80 bg-navy-900/75 p-5"
+              />
+            ))}
+          </div>
+          <div className="grid gap-6 lg:grid-cols-12">
+            <div className="h-80 animate-pulse rounded-2xl border border-slate-800/80 bg-navy-900/75 lg:col-span-5" />
+            <div className="h-80 animate-pulse rounded-2xl border border-slate-800/80 bg-navy-900/75 lg:col-span-7" />
+          </div>
+        </div>
+      )}
+
       {activeTab === 'admin_overview' && metrics && (
         <>
           <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
@@ -465,29 +564,57 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ activeTab, onTab
               label="Total Tickets"
               value={metrics.total_tickets}
               sublabel={`${metrics.in_progress_tickets} actively in progress`}
+              hint="View all tickets →"
               icon={<FolderKanban className="h-5 w-5" />}
               accent="blue"
+              onClick={() => {
+                resetQueueFilters();
+                onTabChange('admin_tickets');
+              }}
             />
             <StatCard
               label="Open Queue"
               value={metrics.open_tickets}
               sublabel={`${metrics.high_priority_tickets} total high priority`}
+              hint="Filter open queue →"
               icon={<Inbox className="h-5 w-5" />}
               accent="amber"
+              onClick={() => {
+                resetQueueFilters();
+                setStatusFilter('OPEN');
+                onTabChange('admin_tickets');
+              }}
             />
             <StatCard
               label="Pending Approval"
               value={metrics.pending_approval_tickets}
-              sublabel="Flagged by policy guardrails"
+              sublabel={
+                metrics.approval_queue_count > 0
+                  ? `${metrics.approval_queue_count} awaiting human review`
+                  : 'No requests awaiting approval'
+              }
+              hint="Open approval queue →"
               icon={<ShieldAlert className="h-5 w-5" />}
               accent="violet"
+              highlight={metrics.pending_approval_tickets > 0}
+              onClick={() => {
+                resetQueueFilters();
+                setStatusFilter('PENDING_APPROVAL');
+                onTabChange('admin_tickets');
+              }}
             />
             <StatCard
-              label="Resolved"
+              label="Resolved & Closed"
               value={metrics.resolved_tickets + metrics.closed_tickets}
-              sublabel="Confirmed resolved cases"
+              sublabel={`${metrics.resolved_tickets} resolved • ${metrics.closed_tickets} closed`}
+              hint="View resolved cases →"
               icon={<CheckCircle2 className="h-5 w-5" />}
               accent="emerald"
+              onClick={() => {
+                resetQueueFilters();
+                setStatusFilter('RESOLVED');
+                onTabChange('admin_tickets');
+              }}
             />
           </div>
 
@@ -695,32 +822,39 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ activeTab, onTab
                 </button>
               </div>
               <div className="mt-4 space-y-2.5 max-h-[420px] overflow-y-auto pr-1">
-                {metrics.recent_activity.map((act) => (
-                  <button
-                    key={act.id}
-                    onClick={() => inspectTicket(act.ticket_id)}
-                    className="flex w-full items-start justify-between gap-3 rounded-xl border border-slate-800/80 bg-navy-950/60 p-3 text-left transition hover:border-slate-700"
-                  >
-                    <div className="min-w-0 space-y-1">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-mono text-xs font-semibold text-blue-300">
-                          {act.ticket_number}
-                        </span>
-                        <span className="rounded bg-navy-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
-                          {act.event_type.replace(/_/g, ' ')}
-                        </span>
+                {metrics.recent_activity.length === 0 ? (
+                  <div className="rounded-xl border border-dashed border-slate-800 p-8 text-center text-xs text-slate-400">
+                    No customer or system events recorded yet.
+                  </div>
+                ) : (
+                  metrics.recent_activity.map((act) => (
+                    <button
+                      key={act.id}
+                      type="button"
+                      onClick={() => inspectTicket(act.ticket_id)}
+                      className="flex w-full items-start justify-between gap-3 rounded-xl border border-slate-800/80 bg-navy-950/60 p-3 text-left transition hover:border-slate-700 hover:bg-navy-950"
+                    >
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-mono text-xs font-semibold text-blue-300">
+                            {act.ticket_number}
+                          </span>
+                          <span className="rounded bg-navy-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+                            {act.event_type.replace(/_/g, ' ')}
+                          </span>
+                        </div>
+                        <p className="truncate text-xs font-medium text-slate-200">{act.subject}</p>
+                        <p className="text-[11px] text-slate-400">
+                          {act.actor_name}
+                          {act.new_value ? ` → ${act.new_value}` : ''}
+                        </p>
                       </div>
-                      <p className="truncate text-xs font-medium text-slate-200">{act.subject}</p>
-                      <p className="text-[11px] text-slate-400">
-                        {act.actor_name}
-                        {act.new_value ? ` → ${act.new_value}` : ''}
-                      </p>
-                    </div>
-                    <span className="shrink-0 text-[11px] text-slate-500">
-                      {formatRelativeTime(act.created_at)}
-                    </span>
-                  </button>
-                ))}
+                      <span className="shrink-0 text-[11px] text-slate-500">
+                        {formatRelativeTime(act.created_at)}
+                      </span>
+                    </button>
+                  ))
+                )}
               </div>
             </div>
           </div>
@@ -730,9 +864,81 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ activeTab, onTab
       {/* Ticket Management & 7-Section Inspector */}
       {activeTab === 'admin_tickets' && (
         <div className="grid gap-6 lg:grid-cols-12">
-          {/* Left Queue */}
-          <div className="space-y-3 lg:col-span-4">
+          {/* Left Queue (hidden on small screens while inspecting a ticket) */}
+          <div className={`space-y-3 lg:col-span-4 ${selectedTicket ? 'hidden lg:block' : 'block'}`}>
             <div className="rounded-xl border border-slate-800 bg-navy-900/90 p-3 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                  Queue ({tickets.length})
+                </span>
+                {hasActiveFilters && (
+                  <button
+                    type="button"
+                    onClick={resetQueueFilters}
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-400 hover:text-blue-300"
+                  >
+                    <X className="h-3 w-3" />
+                    Clear filters
+                  </button>
+                )}
+              </div>
+
+              {/* Quick Approval & Triage Chips */}
+              <div className="flex flex-wrap gap-1.5">
+                <button
+                  type="button"
+                  onClick={resetQueueFilters}
+                  className={`rounded-md border px-2 py-1 text-[11px] font-medium transition ${
+                    !hasActiveFilters
+                      ? 'border-blue-500/40 bg-blue-500/15 text-blue-200'
+                      : 'border-slate-800 bg-navy-950 text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  All
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setStatusFilter(statusFilter === 'PENDING_APPROVAL' ? '' : 'PENDING_APPROVAL');
+                  }}
+                  className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium transition ${
+                    statusFilter === 'PENDING_APPROVAL'
+                      ? 'border-violet-500/45 bg-violet-500/20 text-violet-200'
+                      : 'border-slate-800 bg-navy-950 text-slate-300 hover:border-violet-500/35'
+                  }`}
+                >
+                  <ShieldAlert className="h-3 w-3 text-violet-300" />
+                  Approval Queue
+                  {metrics && metrics.approval_queue_count > 0 && (
+                    <span className="rounded bg-violet-500/30 px-1 font-mono text-[10px] text-violet-100">
+                      {metrics.approval_queue_count}
+                    </span>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCategoryFilter(categoryFilter === 'ORDER_STATUS' ? '' : 'ORDER_STATUS')}
+                  className={`rounded-md border px-2 py-1 text-[11px] font-medium transition ${
+                    categoryFilter === 'ORDER_STATUS'
+                      ? 'border-sky-500/45 bg-sky-500/20 text-sky-200'
+                      : 'border-slate-800 bg-navy-950 text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  Order Lookup
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPriorityFilter(priorityFilter === 'HIGH' ? '' : 'HIGH')}
+                  className={`rounded-md border px-2 py-1 text-[11px] font-medium transition ${
+                    priorityFilter === 'HIGH'
+                      ? 'border-rose-500/45 bg-rose-500/20 text-rose-200'
+                      : 'border-slate-800 bg-navy-950 text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  High Priority
+                </button>
+              </div>
+
               <div className="relative">
                 <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-slate-500" />
                 <input
@@ -743,7 +949,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ activeTab, onTab
                   className="w-full rounded-lg border border-slate-800 bg-navy-950 py-2 pl-9 pr-3 text-xs text-white placeholder-slate-500 focus:border-blue-500 focus:outline-none"
                 />
               </div>
-              <div className="grid grid-cols-3 gap-2">
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
                 <select
                   value={statusFilter}
                   onChange={(e) => setStatusFilter(e.target.value as TicketStatus | '')}
@@ -783,40 +989,76 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ activeTab, onTab
 
             <div className="space-y-2.5 max-h-[760px] overflow-y-auto pr-1">
               {loading ? (
-                <div className="rounded-xl border border-slate-800 bg-navy-900/70 p-6 text-center text-xs text-slate-400">
-                  Loading queue...
+                <div className="space-y-2.5">
+                  {[0, 1, 2, 3].map((slot) => (
+                    <div
+                      key={slot}
+                      className="h-28 animate-pulse rounded-xl border border-slate-800/80 bg-navy-900/70 p-4"
+                    />
+                  ))}
                 </div>
               ) : tickets.length === 0 ? (
-                <div className="rounded-xl border border-dashed border-slate-800 p-8 text-center text-xs text-slate-400">
-                  No tickets match your current filters.
+                <div className="rounded-xl border border-dashed border-slate-800 bg-navy-900/40 p-8 text-center text-xs text-slate-400 space-y-2.5">
+                  <p>No tickets match your current filters.</p>
+                  {hasActiveFilters && (
+                    <button
+                      type="button"
+                      onClick={resetQueueFilters}
+                      className="rounded-lg border border-slate-700 bg-navy-900 px-3 py-1.5 text-[11px] font-medium text-blue-300 hover:bg-navy-800"
+                    >
+                      Reset Filters
+                    </button>
+                  )}
                 </div>
               ) : (
                 tickets.map((t) => {
                   const selected = selectedTicket?.id === t.id;
+                  const needsHumanReview = t.approval_status === 'PENDING';
+                  const leftBorder = selected
+                    ? 'border-l-blue-400'
+                    : needsHumanReview
+                      ? 'border-l-violet-400'
+                      : t.escalated
+                        ? 'border-l-rose-400'
+                        : t.execution_status === 'SUCCEEDED'
+                          ? 'border-l-emerald-400'
+                          : 'border-l-slate-700';
+
                   return (
                     <button
                       key={t.id}
+                      type="button"
                       onClick={() => inspectTicket(t.id)}
-                      className={`w-full rounded-xl border p-4 text-left transition ${
+                      className={`w-full rounded-xl border border-l-4 p-3.5 text-left transition ${leftBorder} ${
                         selected
                           ? 'border-blue-500/60 bg-navy-850 ring-1 ring-blue-500/30'
-                          : 'border-slate-800/90 bg-navy-900/80 hover:border-slate-700'
+                          : needsHumanReview
+                            ? 'border-slate-800/90 bg-violet-950/10 hover:border-violet-500/45'
+                            : 'border-slate-800/90 bg-navy-900/80 hover:border-slate-700'
                       }`}
                     >
                       <div className="flex items-center justify-between gap-2">
-                        <span className="font-mono text-xs font-semibold text-blue-300">
-                          {t.ticket_number}
-                        </span>
-                        <span className="text-[11px] text-slate-500">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-mono text-xs font-semibold text-blue-300">
+                            {t.ticket_number}
+                          </span>
+                          {t.order_reference && (
+                            <span className="rounded border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 font-mono text-[10px] text-sky-200">
+                              {t.order_reference}
+                            </span>
+                          )}
+                        </div>
+                        <span className="shrink-0 text-[11px] text-slate-500">
                           {formatRelativeTime(t.created_at)}
                         </span>
                       </div>
                       <p className="mt-1 line-clamp-1 text-sm font-medium text-white">{t.subject}</p>
-                      <p className="mt-0.5 text-[11px] text-slate-400">
+                      <p className="mt-0.5 truncate text-[11px] text-slate-400">
                         {t.customer_name} • {t.customer_email}
                       </p>
                       <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
                         <StatusBadge status={t.status} />
+                        {t.approval_status === 'PENDING' && <ApprovalBadge approvalStatus={t.approval_status} />}
                         <PriorityBadge priority={t.priority} />
                         <EscalatedBadge escalated={t.escalated} />
                         <ExecutionBadge status={t.execution_status} />
@@ -829,8 +1071,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ activeTab, onTab
           </div>
 
           {/* Right 7-Section Ticket Inspector */}
-          <div className="lg:col-span-8">
-            {!selectedTicket ? (
+          <div className={`lg:col-span-8 ${!selectedTicket ? 'hidden lg:block' : 'block'}`}>
+            {inspectingTicket && !selectedTicket ? (
+              <div className="flex min-h-[560px] flex-col items-center justify-center rounded-2xl border border-slate-800 bg-navy-900/70 p-10 text-center">
+                <Loader2 className="h-8 w-8 animate-spin text-blue-400" />
+                <p className="mt-3 text-xs font-medium text-slate-300">Loading ticket details...</p>
+              </div>
+            ) : !selectedTicket ? (
               <div className="flex h-full min-h-[560px] flex-col items-center justify-center rounded-2xl border border-dashed border-slate-800 bg-navy-900/40 p-10 text-center">
                 <ShieldCheck className="h-10 w-10 text-slate-600" />
                 <p className="mt-3 text-sm font-medium text-slate-300">Select a ticket to inspect</p>
@@ -841,6 +1088,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ activeTab, onTab
               </div>
             ) : (
               <div className="space-y-4">
+                <div className="flex items-center justify-between gap-2 lg:hidden">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedTicket(null)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-navy-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-navy-800"
+                  >
+                    <ArrowLeft className="h-3.5 w-3.5" />
+                    Back to Ticket Queue
+                  </button>
+                  {inspectingTicket && <Loader2 className="h-4 w-4 animate-spin text-blue-400" />}
+                </div>
                 {actionBanner && (
                   <div
                     className={`flex items-start gap-2.5 rounded-xl border px-4 py-3 text-xs ${
@@ -1204,20 +1462,29 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ activeTab, onTab
 
                         {latestOrderLookup && (
                           <div
-                            className={`rounded-xl border p-3.5 text-xs space-y-2.5 ${
+                            className={`rounded-xl border p-4 text-xs space-y-3 ${
                               latestOrderLookup.lookup_status === 'FOUND'
-                                ? 'border-sky-500/35 bg-sky-950/20'
+                                ? 'border-emerald-500/35 bg-gradient-to-br from-emerald-950/25 via-navy-950/80 to-sky-950/20'
                                 : latestOrderLookup.lookup_status === 'MALFORMED'
-                                  ? 'border-rose-500/35 bg-rose-950/20'
-                                  : 'border-amber-500/35 bg-amber-950/20'
+                                  ? 'border-rose-500/40 bg-rose-950/25'
+                                  : 'border-amber-500/40 bg-amber-950/20'
                             }`}
                           >
                             <div className="flex flex-wrap items-center justify-between gap-2">
-                              <p className="text-[11px] font-semibold uppercase tracking-wider text-sky-200">
-                                Order Status Lookup Result
-                              </p>
+                              <div className="flex items-center gap-2">
+                                {latestOrderLookup.lookup_status === 'FOUND' ? (
+                                  <PackageCheck className="h-4 w-4 text-emerald-300" />
+                                ) : latestOrderLookup.lookup_status === 'MALFORMED' ? (
+                                  <AlertTriangle className="h-4 w-4 text-rose-300" />
+                                ) : (
+                                  <PackageX className="h-4 w-4 text-amber-300" />
+                                )}
+                                <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-200">
+                                  Order Status Lookup Result
+                                </p>
+                              </div>
                               <span
-                                className={`rounded-md border px-2 py-0.5 font-mono text-[10px] font-semibold ${
+                                className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 font-mono text-[10px] font-semibold ${
                                   latestOrderLookup.lookup_status === 'FOUND'
                                     ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
                                     : latestOrderLookup.lookup_status === 'MALFORMED'
@@ -1225,40 +1492,76 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ activeTab, onTab
                                       : 'border-amber-500/40 bg-amber-500/15 text-amber-200'
                                 }`}
                               >
-                                {latestOrderLookup.lookup_status}
+                                {formatLookupStatusLabel(latestOrderLookup.lookup_status)}
                               </span>
                             </div>
-                            <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
-                              <div className="rounded-lg border border-slate-800/90 bg-navy-950/80 px-2.5 py-2">
+
+                            <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+                              <div className="rounded-lg border border-slate-800/90 bg-navy-950/85 px-3 py-2.5">
                                 <p className="text-[10px] uppercase tracking-wider text-slate-400">Reference ID</p>
-                                <p className="mt-0.5 font-mono text-xs font-medium text-white">
+                                <p className="mt-1 font-mono text-xs font-semibold text-white">
                                   {latestOrderLookup.reference_id || selectedTicket.order_reference || '—'}
                                 </p>
                               </div>
-                              <div className="rounded-lg border border-slate-800/90 bg-navy-950/80 px-2.5 py-2">
+                              <div className="rounded-lg border border-slate-800/90 bg-navy-950/85 px-3 py-2.5">
                                 <p className="text-[10px] uppercase tracking-wider text-slate-400">Order Status</p>
-                                <p className="mt-0.5 text-xs font-semibold text-sky-200">
-                                  {latestOrderLookup.order_status || '—'}
+                                <p
+                                  className={`mt-1 inline-flex rounded px-1.5 py-0.5 text-xs font-semibold ${
+                                    latestOrderLookup.lookup_status === 'FOUND'
+                                      ? 'bg-emerald-500/15 text-emerald-200'
+                                      : latestOrderLookup.lookup_status === 'MALFORMED'
+                                        ? 'bg-rose-500/15 text-rose-200'
+                                        : 'bg-amber-500/15 text-amber-200'
+                                  }`}
+                                >
+                                  {latestOrderLookup.order_status || 'Unavailable'}
                                 </p>
                               </div>
-                              <div className="rounded-lg border border-slate-800/90 bg-navy-950/80 px-2.5 py-2">
+                              <div className="rounded-lg border border-slate-800/90 bg-navy-950/85 px-3 py-2.5">
                                 <p className="text-[10px] uppercase tracking-wider text-slate-400">Tracking Number</p>
-                                <p className="mt-0.5 font-mono text-xs text-slate-100">
-                                  {latestOrderLookup.tracking_number || 'Unavailable'}
-                                </p>
+                                <div className="mt-1 flex items-center justify-between gap-2">
+                                  <p className="truncate font-mono text-xs text-slate-100">
+                                    {latestOrderLookup.tracking_number || 'Unavailable'}
+                                  </p>
+                                  {latestOrderLookup.tracking_number && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleCopyTracking(latestOrderLookup.tracking_number!)}
+                                      title="Copy tracking number"
+                                      className="inline-flex shrink-0 items-center gap-1 rounded border border-slate-700 bg-navy-900 px-1.5 py-0.5 text-[10px] text-slate-300 hover:bg-slate-800"
+                                    >
+                                      {copiedTracking ? (
+                                        <>
+                                          <Check className="h-2.5 w-2.5 text-emerald-300" />
+                                          Copied
+                                        </>
+                                      ) : (
+                                        <>
+                                          <Copy className="h-2.5 w-2.5" />
+                                          Copy
+                                        </>
+                                      )}
+                                    </button>
+                                  )}
+                                </div>
                               </div>
-                              <div className="rounded-lg border border-slate-800/90 bg-navy-950/80 px-2.5 py-2">
+                              <div className="rounded-lg border border-slate-800/90 bg-navy-950/85 px-3 py-2.5">
                                 <p className="text-[10px] uppercase tracking-wider text-slate-400">Estimated Delivery</p>
-                                <p className="mt-0.5 font-mono text-xs text-slate-100">
+                                <p className="mt-1 font-mono text-xs text-slate-100">
                                   {latestOrderLookup.estimated_delivery || 'Unavailable'}
                                 </p>
                               </div>
                             </div>
+
                             {latestOrderLookup.summary && (
-                              <p className="text-slate-200">{latestOrderLookup.summary}</p>
+                              <div className="rounded-lg border border-slate-800/80 bg-navy-950/65 px-3 py-2 text-slate-200 leading-relaxed">
+                                {latestOrderLookup.summary}
+                              </div>
                             )}
                             {latestOrderLookup.error_message && (
-                              <p className="text-rose-300 font-medium">{latestOrderLookup.error_message}</p>
+                              <div className="rounded-lg border border-rose-500/35 bg-rose-950/35 px-3 py-2 text-rose-200 font-medium">
+                                {latestOrderLookup.error_message}
+                              </div>
                             )}
                           </div>
                         )}
@@ -1342,17 +1645,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ activeTab, onTab
                         </div>
 
                         {selectedTicket.execution_jobs && selectedTicket.execution_jobs.length > 0 && (
-                          <div className="space-y-2 pt-1">
-                            <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                              Execution History ({selectedTicket.execution_jobs.length})
-                            </p>
-                            <div className="max-h-72 space-y-2 overflow-y-auto pr-1">
-                              {selectedTicket.execution_jobs.map((job) => {
+                          <div className="space-y-2.5 pt-1">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                                Execution History ({selectedTicket.execution_jobs.length})
+                              </p>
+                              <span className="text-[11px] text-slate-500">Newest snapshot first</span>
+                            </div>
+                            <div className="max-h-80 space-y-2.5 overflow-y-auto pr-1">
+                              {selectedTicket.execution_jobs.map((job, idx) => {
                                 const duration = formatExecutionDuration(job.started_at, job.completed_at);
                                 return (
                                   <div
                                     key={job.id}
-                                    className={`rounded-lg border p-3 text-[11px] space-y-1.5 ${executionHistoryCardClass(job.status)}`}
+                                    className={`rounded-xl border p-3.5 text-[11px] space-y-2 ${executionHistoryCardClass(job.status)}`}
                                   >
                                     <div className="flex flex-wrap items-center justify-between gap-2">
                                       <div className="flex flex-wrap items-center gap-2">
@@ -1360,20 +1666,30 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ activeTab, onTab
                                           Attempt #{job.attempt_number}
                                         </span>
                                         <ExecutionBadge status={job.status} />
+                                        {idx === 0 && (
+                                          <span className="rounded bg-blue-500/20 px-1.5 py-0.5 font-mono text-[10px] font-medium text-blue-200">
+                                            Latest
+                                          </span>
+                                        )}
                                         {job.external_job_id ? (
                                           <span className="rounded bg-navy-950/80 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
                                             Job #{job.external_job_id}
                                           </span>
                                         ) : (
                                           <span className="font-mono text-[10px] text-slate-400">
-                                            No Orchestrator Job ID
+                                            Pre-dispatch record
                                           </span>
                                         )}
                                       </div>
                                       <span className="text-slate-400">{formatDateTime(job.created_at)}</span>
                                     </div>
+                                    <p className="text-[11px] text-slate-300/90">
+                                      {executionStateHint(job.status)}
+                                    </p>
                                     <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-slate-300">
-                                      <span>{job.process_name || job.action}</span>
+                                      <span className="font-medium text-slate-200">
+                                        {job.process_name || job.action}
+                                      </span>
                                       <span className="text-slate-500">•</span>
                                       <span>by {job.admin_email}</span>
                                       {duration && (
@@ -1390,13 +1706,21 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ activeTab, onTab
                                       </div>
                                     )}
                                     {job.output_arguments && Object.keys(job.output_arguments).length > 0 && (
-                                      <pre className="overflow-x-auto rounded border border-emerald-500/20 bg-navy-950/85 p-2 font-mono text-[10px] text-emerald-100">
+                                      <pre className="overflow-x-auto rounded border border-emerald-500/20 bg-navy-950/85 p-2.5 font-mono text-[10px] text-emerald-100">
                                         {JSON.stringify(job.output_arguments, null, 2)}
                                       </pre>
                                     )}
                                     {job.error_details && (
-                                      <div className="rounded border border-rose-500/30 bg-rose-950/35 px-2.5 py-1.5 text-rose-200">
-                                        <span className="font-semibold">Failure Details: </span>
+                                      <div
+                                        className={`rounded border px-2.5 py-2 ${
+                                          job.status === 'CANCELLED'
+                                            ? 'border-slate-600/70 bg-slate-900/70 text-slate-300'
+                                            : 'border-rose-500/35 bg-rose-950/35 text-rose-200'
+                                        }`}
+                                      >
+                                        <span className="font-semibold">
+                                          {job.status === 'CANCELLED' ? 'Cancellation Note: ' : 'Failure Details: '}
+                                        </span>
                                         {job.error_details}
                                       </div>
                                     )}

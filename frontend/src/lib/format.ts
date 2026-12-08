@@ -172,3 +172,39 @@ export function formatOutputValue(value: unknown): string {
   if (typeof value === 'number' || typeof value === 'boolean') return String(value);
   return JSON.stringify(value);
 }
+
+export function executionStateHint(status: ExecutionStatus): string {
+  switch (status) {
+    case 'QUEUED':
+      return 'Submitted to Orchestrator queue, awaiting Serverless worker';
+    case 'RUNNING':
+      return 'Actively executing in UiPath Cloud Serverless runtime';
+    case 'SUCCEEDED':
+      return 'Completed successfully in Orchestrator (ticket resolution remains manual)';
+    case 'FAILED':
+      return 'Execution failed — review details below before retrying';
+    case 'CANCELLED':
+      return 'Cancelled before completion';
+    case 'APPROVED':
+      return 'Approved by human reviewer and ready for dispatch';
+    case 'AWAITING_APPROVAL':
+      return 'Blocked pending human approval';
+    default:
+      return 'External automation not requested';
+  }
+}
+
+export function formatLookupStatusLabel(
+  status: 'FOUND' | 'NOT_FOUND' | 'MISSING_REFERENCE' | 'MALFORMED',
+): string {
+  switch (status) {
+    case 'FOUND':
+      return 'Order Found';
+    case 'NOT_FOUND':
+      return 'Order Not Found';
+    case 'MISSING_REFERENCE':
+      return 'Missing Order Reference';
+    case 'MALFORMED':
+      return 'Malformed Output';
+  }
+}
